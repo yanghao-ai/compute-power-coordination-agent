@@ -1,6 +1,6 @@
 # 算电协同智能体（Aitra CPCA）
 
-> 面向 Kubernetes 大模型推理的算电协同闭环系统：精准计量每 token 能耗（`J/token`），在时延 SLO 边界内按实测能效弹性调控 GPU 副本，并在同一请求轨迹下与主流方案公平对比。
+> 面向 Kubernetes 大模型推理的算电协同闭环系统：在满足时延服务等级目标（SLO）的前提下，按实测能效弹性调控 GPU 副本，降低单位输出 token 的 GPU 能耗（`J/token`）。
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/yanghao-ai/compute-power-coordination-agent/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/yanghao-ai/compute-power-coordination-agent/actions/workflows/ci.yml)
@@ -13,9 +13,9 @@
 
 **算电协同智能体（Compute-Power Coordination Agent，简称 CPCA）** 将**单位有效产出的能耗**（`J/token`）直接引入 Kubernetes 推理控制闭环：
 
-- **可归属的能效计量**：把物理 GPU 能耗精准归属到对应 vLLM Pod 与输出 token，打通“电力消耗”与“有效算力产出”。
+- **可归属的能效计量**：基于逐卡能耗计数器将物理 GPU 能耗归属到对应 vLLM Pod 与输出 token（按采样边界报告上下界），打通“电力消耗”与“有效算力产出”。
 - **SLO 边界内的能效决策**：基于离线标定的 `(QPS, 副本数)` 能效画像与在线负载趋势，动态选择满足时延约束且 `J/token` 最低的 GPU 副本数。
-- **同轨迹公平对照**：用同一套冻结提示词和泊松请求轨迹，对比 CPCA 与 KEDA、AIBrix、Zeus、vLLM 优先级等主流方案的能耗、时延与稳定性，所有结果可在对比看板中复现与审计。
+- **同轨迹公平对照**：用同一套冻结提示词和泊松请求轨迹，对比 CPCA 与 KEDA、AIBrix、Zeus、vLLM 优先级等主流方案的能耗、时延与稳定性，所有结果可在对比看板中查看与审计。
 
 CPCA 属于 Aitra 生态，内置扩展自 [Aitra Meter](https://github.com/aitra-ai/aitra-meter) 的计量组件（`cpca-meter`），保留 `aitra_` 指标命名，无需额外部署其他 Aitra 服务即可独立运行。
 
@@ -23,20 +23,20 @@ CPCA 属于 Aitra 生态，内置扩展自 [Aitra Meter](https://github.com/aitr
 
 Aitra CPCA 采用四层逻辑架构：验证与看板层、算电协同控制层（CPCA）、能耗计量与归属层（Aitra Meter）与 Kubernetes/GPU 节点层构成闭环。
 
-系统围绕“**离线标定 → 在线闭环 → 同轨迹验收**”三个阶段运行：
+系统围绕“**离线标定 → 在线闭环**（核心运行流程）→ **同轨迹策略对照**（可选横向对比）”展开：
 
 1. **离线标定（一次标定，多次复用）**<br>
    锁定提示词分布、模型及运行时配置等基准条件以控制变量，搜索各 GPU 副本数在时延 SLO 内可承载的最大吞吐，测出不同 `(QPS, 副本数)` 组合下的 `J/token`，封存为可复用的能效画像。
 2. **在线算电协同闭环（计量 → 决策 → 受控执行与收敛验证）**
-   - **计量与归属（`cpca-meter`）**：采集物理 GPU 能耗计数器（DCGM / NVML）与 vLLM 输出 token、排队深度，结合 `kubelet / CRI` 设备映射完成 `Pod ↔ GPU` 能耗归属，统一输出 `J/token` 快照。
+   - **计量与归属（`cpca-meter`）**：采集物理 GPU 逐卡能耗计数器（DCGM）与 vLLM 输出 token、排队深度，结合 `kubelet / CRI` 设备映射完成 `Pod ↔ GPU` 能耗归属，统一输出 `J/token` 快照。
    - **动态能效决策（`energyops`）**：仅依据实测通过的画像点做决策；负载上升时先按趋势外推并叠加安全裕量（默认 +1 QPS），在满足 SLO 的候选副本中优先选择 `J/token` 最低的配置；无可行副本时拒绝盲目动作。
-   - **受控执行与收敛验证**：面向智能体自主调控，将“先预检、再授权（`--execute`）”与作用边界（单目标、副本上下限、时长及 Lease 互斥）内建为执行前门禁，并在每次扩缩容后主动验证 Pod 就绪、请求排空与物理 GPU 释放，确保调控动作真正收敛闭环。
-3. **同轨迹对比与看板验收**<br>
-   实验回放器在同一套请求轨迹下串行运行多种策略，校验实验可比性与四项闭环门禁（链路、SLO、能耗计量、环境清理），在对比看板中支持并排展示 4 组动态负载结果。
+   - **受控执行与收敛验证**：面向智能体自主调控，将“先预检、再授权（`--execute`）”与作用边界（单目标、副本上下限、时长及 Lease 互斥）内建为执行前门禁，并在每次扩缩容后主动验证 Pod 就绪、请求排空与物理 GPU 释放；单次运行结束后独立完成四项闭环门禁判定（链路、SLO、能耗计量、环境清理）。
+3. **同轨迹策略对照（可选）**<br>
+   如需与其他策略横向对比，实验回放器可将同一套请求轨迹重放到不同策略组以控制变量，校验实验可比性与各组门禁状态，并在对比看板中支持并排展示 4 组动态负载结果。
 
 ## 策略对照
 
-本项目将每种调控策略编为一个实验组（以字母标识），覆盖**算力编排、功率调控与负载优先级**三类协同维度，均可在看板中直接对比：
+本项目将每种调控策略编为一个实验组（以字母标识），覆盖**算力编排、功率调控与负载优先级**三类协同维度，均可在看板中并排展示（实际横向对比需满足同请求轨迹、同实验条件且各组通过门禁）：
 
 | 组 | 策略 | 协同维度 | 副本数控制方 | 指南 |
 | --- | --- | --- | --- | --- |
@@ -70,12 +70,12 @@ npm run dev                    # 访问 http://localhost:3504
 - Kubernetes 集群中一台配备 NVIDIA GPU 的 Linux 节点（需节点 root 权限）；
 - 容器运行时为 Docker 或 containerd，并已安装 NVIDIA Device Plugin；
 - Go 1.26 与 Python 3.10+（用于构建与运行工具）；
-- 集群已安装 KEDA（仅 **K**、**W** 两组需要）。
+- 集群已安装 KEDA（KEDA 相关对照组，如 **K**、**W** 组需要）。
 
 ### 运行步骤
 
 1. 按 [部署文档](deploy/energyops/README.md) 部署 vLLM 模型与 GPU 监控指标。
-2. 按 [快速上手](docs/guides/getting-started.md) 完成离线标定并运行策略对比：
+2. 按 [快速上手](docs/guides/getting-started.md) 完成编译、项目配置、`cpca-meter` 启动与离线标定（该文档也提供定负载快速对比示例），再按 [动态负载](docs/guides/dynamic-load.md) 准备 12 分钟（720s）负载曲线 `my-project/stages.json` 并运行 P 组动态实验：
 
 ```bash
 project() { python3 scripts/energyops-project.py --project my-project/project.json "$@"; }
@@ -87,11 +87,12 @@ project calibrate --execute   # 实测各副本数容量与 J/token 能效
 project analyze               # 基于原始记录重算统计结果
 project profile               # 生成供控制器使用的能效画像
 
-project run --group P --qps 5 --replicas 2 --allowed-replicas 1 2            # 仅预检
-project run --group P --qps 5 --replicas 2 --allowed-replicas 1 2 --execute  # 实际执行
+# 12 分钟（720s）动态负载 P 组实验
+LOAD=(--config my-project/live.json --qps-stages my-project/stages.json --arrival-mode poisson --drain-seconds 60
+  --observation-mode window-mean-smoothed-trend --observation-window-seconds 60)
+python3 scripts/energyops-dynamic-load.py "${LOAD[@]}" --output my-project/runs/dynamic/check          # 仅预检
+python3 scripts/energyops-dynamic-load.py "${LOAD[@]}" --output my-project/runs/dynamic/p-1 --execute  # 实际执行
 ```
-
-> 离线标定需对每种副本数下的每个负载点重复测量 3 次（每次 3 分钟），示例配置最长运行 5 小时；标定完成后可在相同环境下重复复用。
 
 ## 现状与限制
 
